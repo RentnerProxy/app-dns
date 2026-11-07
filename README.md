@@ -1,2 +1,2 @@
-Hier entsteht die optionale DNS-App für RentnerProxy.
-Geplant sind DNS-01 und DDNS über Cloudflare, deSEC und Hetzner.
+This repository will contain an optional DNS app for RentnerProxy.
+It will provide DNS-01 challenges and DDNS through Cloudflare, deSEC, and Hetzner.
