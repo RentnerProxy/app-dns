@@ -1,0 +1,52 @@
+name: CI
+
+on:
+    pull_request:
+    push:
+        branches: [main]
+
+permissions:
+    contents: read
+
+jobs:
+    rust:
+        name: Rust (${{ matrix.runner }})
+        runs-on: ${{ matrix.runner }}
+        timeout-minutes: 15
+        strategy:
+            fail-fast: false
+            matrix:
+                runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        services:
+            postgres:
+                image: mirror.gcr.io/library/postgres:18.7-alpine3.24
+                env:
+                    POSTGRES_USER: dns_ci
+                    POSTGRES_PASSWORD: local-ci-only
+                    POSTGRES_DB: rentnerproxy_dns_test
+                ports:
+                    - 5432
+                options: >-
+                    --health-cmd "pg_isready -U dns_ci -d rentnerproxy_dns_test"
+                    --health-interval 5s --health-timeout 5s --health-retries 10
+        steps:
+            - name: Check out the exact source revision
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: ${{ github.event.pull_request.head.sha || github.sha }}
+                  persist-credentials: false
+            - run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
+            - name: Check formatting
+              working-directory: core
+              run: cargo +1.100.0 fmt --all -- --check
+            - name: Lint
+              working-directory: core
+              run: cargo +1.100.0 clippy --locked --all-targets -- -D warnings
+            - name: Test DNS challenge ownership, replay and recovery
+              working-directory: core
+              run: cargo +1.100.0 test --locked
+            - name: Recover the challenge journal across PostgreSQL connections
+              working-directory: core
+              env:
+                  DNS_TEST_DATABASE_URL: postgresql://dns_ci:local-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/rentnerproxy_dns_test
+              run: cargo +1.100.0 test --locked --test postgres_journal -- --ignored
