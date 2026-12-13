@@ -1,3 +1,6 @@
+#[path = "fixtures/ddns.rs"]
+mod ddns_fixture;
+
 use std::{env, net::IpAddr, thread, time::Duration};
 
 use rentnerproxy_app_dns::{
@@ -57,6 +60,7 @@ fn fixture_client(config: &Config) -> (Runtime, Client) {
             .batch_execute(concat!(
                 "CREATE SCHEMA app;",
                 include_str!("../../migrations/0001-dns-challenges.sql"),
+                include_str!("../../migrations/0002-ddns-import.sql"),
             ))
             .await
             .unwrap_or_else(|_| panic!("Cannot provision the fresh test schema"));
@@ -112,6 +116,50 @@ impl Provider for FixtureProvider {
     }
 }
 
+fn check_ddns_receipt(config: &Config, runtime: &Runtime, admin: &Client) {
+    use ddns_fixture::{ZONE, approval, document};
+    use rentnerproxy_app_dns::ddns::{ImportError, Staging};
+
+    let mut source = document();
+    let bytes = serde_json::to_vec(&source).unwrap();
+    let approved = approval(&bytes, &[ZONE]);
+    let mut journal = reopen(config);
+    assert_eq!(journal.stage_ddns(&bytes, approved), Ok(Staging::Stored));
+    drop(journal);
+
+    let mut journal = reopen(config);
+    assert_eq!(
+        journal.stage_ddns(&bytes, approval(&bytes, &[])),
+        Err(ImportError::ScopeMismatch)
+    );
+    assert_eq!(
+        journal.stage_ddns(&bytes, approved),
+        Ok(Staging::AlreadyStored)
+    );
+    let rotated = rentnerproxy_app_dns::ddns::Zone {
+        connection_revision: 4,
+        ..ZONE
+    };
+    assert_eq!(
+        journal.stage_ddns(&bytes, approval(&bytes, &[rotated])),
+        Err(ImportError::Conflict)
+    );
+    source["targets"][0]["nextAttemptAt"] = serde_json::json!(2000);
+    let later = serde_json::to_vec(&source).unwrap();
+    assert_eq!(
+        journal.stage_ddns(&later, approval(&later, &[ZONE])),
+        Err(ImportError::Conflict)
+    );
+    let row = runtime
+        .block_on(admin.query_one("SELECT document, zone_bindings FROM app.ddns_import", &[]))
+        .unwrap();
+    assert_eq!(row.get::<_, Vec<u8>>(0), bytes);
+    assert_eq!(
+        row.get::<_, Vec<u8>>(1),
+        serde_json::to_vec(&[ZONE]).unwrap()
+    );
+}
+
 fn present(challenge_id: &str) -> Present<'_> {
     Present {
         challenge_id,
@@ -126,6 +174,7 @@ fn present(challenge_id: &str) -> Present<'_> {
 fn postgres_journal_serializes_workers_and_recovers_durable_transitions() {
     let config = disposable_database();
     let (admin_runtime, admin) = fixture_client(&config);
+    check_ddns_receipt(&config, &admin_runtime, &admin);
     let scope = Scope::new(ZONE, APEX, OWNER).unwrap();
     let record = TxtRecord::new(scope.clone(), "fixture-value").unwrap();
     let mut provider = FixtureProvider {

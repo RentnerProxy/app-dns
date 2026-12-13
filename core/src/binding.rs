@@ -94,7 +94,7 @@ pub(crate) fn valid_id(value: &str) -> bool {
             .all(|b| alphanumeric(b) || matches!(b, b'_' | b'-'))
 }
 
-fn valid_name(name: &str, allow_service_labels: bool) -> bool {
+pub(crate) fn valid_name(name: &str, allow_service_labels: bool) -> bool {
     let mut labels = name.split('.').peekable();
     if name.len() > 253 {
         return false;
