@@ -1,4 +1,5 @@
 mod binding;
+pub mod ddns;
 mod lifecycle;
 mod postgres;
 pub mod wire;

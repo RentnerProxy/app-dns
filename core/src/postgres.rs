@@ -150,6 +150,53 @@ impl PostgresJournal {
     }
 }
 
+impl PostgresJournal {
+    /// Stage an approved snapshot in this installation's private app database.
+    /// No DDNS job is created. Revalidate the complete source and scope on each retry.
+    ///
+    /// # Errors
+    /// Different source bytes or changed connection bindings cannot replace an existing
+    /// receipt. After a storage error reopen the journal and retry with fresh authority.
+    pub fn stage_ddns(
+        &mut self,
+        bytes: &[u8],
+        approval: crate::ddns::Approval<'_>,
+    ) -> Result<crate::ddns::Staging, crate::ddns::ImportError> {
+        use crate::ddns::{ImportError, Staging, inspect};
+
+        let snapshot = inspect(bytes, approval)?;
+        let client = self
+            .client
+            .as_ref()
+            .ok_or(ImportError::StorageUnavailable)?;
+        let digest = approval.source_sha256.as_slice();
+        let revision = i64::from(approval.revision);
+        let bindings = snapshot.bindings.as_slice();
+        let result = self.runtime.block_on(async {
+            timeout(SQL_DEADLINE, async {
+                let values: &[&(dyn ToSql + Sync)] = &[&digest, &revision, &bytes, &bindings];
+                let inserted = client.execute(
+                    "INSERT INTO app.ddns_import (source_sha256, revision, document, zone_bindings)
+                     VALUES ($1, $2, $3, $4) ON CONFLICT (singleton) DO NOTHING",
+                    values,
+                ).await.map_err(|_| BackendUnavailable)?;
+                if inserted == 1 {
+                    return Ok(Some(Staging::Stored));
+                }
+                let same = client.query_opt(
+                    "SELECT 1 FROM app.ddns_import WHERE singleton
+                     AND source_sha256 = $1 AND revision = $2 AND document = $3 AND zone_bindings = $4",
+                    values,
+                ).await.map_err(|_| BackendUnavailable)?;
+                Ok(same.map(|_| Staging::AlreadyStored))
+            }).await
+        });
+        self.finish(result)
+            .map_err(|_| ImportError::StorageUnavailable)?
+            .ok_or(ImportError::Conflict)
+    }
+}
+
 impl Journal for PostgresJournal {
     fn challenge(&mut self, challenge_id: &str) -> Result<Option<Challenge>, BackendUnavailable> {
         let client = self.client.as_ref().ok_or(BackendUnavailable)?;
